@@ -29,6 +29,7 @@ import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieSparkEngineContext;
 import org.apache.hudi.client.functional.TestHoodieMetadataBase;
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
+import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.config.LockConfiguration;
@@ -80,8 +81,10 @@ import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.testutils.InProcessTimeGenerator;
+import org.apache.hudi.common.util.FileFormatUtils;
 import org.apache.hudi.common.util.HoodieDataUtils;
 import org.apache.hudi.common.util.HoodieTimer;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.Pair;
@@ -102,6 +105,7 @@ import org.apache.hudi.metadata.ColumnStatsIndexPrefixRawKey;
 import org.apache.hudi.metadata.FileSystemBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieBackedTableMetadataWriter;
+import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.HoodieMetadataMetrics;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
 import org.apache.hudi.metadata.HoodieTableMetadata;
@@ -4405,6 +4409,9 @@ public class TestHoodieBackedMetadata extends TestHoodieMetadataBase {
         assertTrue(fsFileNames.equals(metadataFilenames),
             "Files within partition " + partition + " should match");
 
+        // Column stats and bloom filter records should match the base files on storage
+        validateColStatsAndBloomFilters(config, metaClient, tableMetadata, partition, metaFilesList);
+
         // FileSystemView should expose the same data
         List<HoodieFileGroup> fileGroups =
             tableView.getAllFileGroups(partition).collect(Collectors.toList());
@@ -4482,6 +4489,88 @@ public class TestHoodieBackedMetadata extends TestHoodieMetadataBase {
 
       // TODO: include validation for record_index partition here.
       log.info("Validation time={}", timer.endTimer());
+    }
+  }
+
+  // Validates column stats and bloom filters against the parquet file footers. 
+  private static void validateColStatsAndBloomFilters(HoodieWriteConfig config, HoodieTableMetaClient metaClient,
+                                                      HoodieTableMetadata tableMetadata, String partition,
+                                                      List<StoragePathInfo> filesInPartition) {
+    boolean colStatsEnabled = config.getMetadataConfig().isColumnStatsIndexEnabled()
+        && metaClient.getTableConfig().isMetadataPartitionAvailable(COLUMN_STATS);
+    boolean bloomFilterEnabled = config.getMetadataConfig().isBloomFilterIndexEnabled()
+        && metaClient.getTableConfig().isMetadataPartitionAvailable(BLOOM_FILTERS);
+    if (!colStatsEnabled && !bloomFilterEnabled) {
+      return;
+    }
+
+    List<StoragePathInfo> baseFiles = filesInPartition.stream()
+        .filter(pathInfo -> FSUtils.isBaseFile(pathInfo.getPath()))
+        .collect(Collectors.toList());
+    if (baseFiles.isEmpty()) {
+      return;
+    }
+
+    HoodieStorage storage = metaClient.getStorage();
+    List<Pair<String, String>> partitionAndFileNames = baseFiles.stream()
+        .map(pathInfo -> Pair.of(partition, pathInfo.getPath().getName()))
+        .collect(Collectors.toList());
+
+    if (colStatsEnabled) {
+      HoodieIndexVersion indexVersion = HoodieTableMetadataUtil.existingIndexVersionOrDefault(COLUMN_STATS.getPartitionPath(), metaClient);
+      // Only the columns the table is configured to index have records in the metadata table
+      List<String> columnsToIndex = new ArrayList<>(HoodieTableMetadataUtil.getColumnsToIndex(
+          metaClient.getTableConfig(), config.getMetadataConfig(),
+          Lazy.eagerly(HoodieTableMetadataUtil.tryResolveSchemaForTable(metaClient)),
+          false, Option.empty(), indexVersion).keySet());
+      if (!columnsToIndex.isEmpty()) {
+        Map<Pair<String, String>, List<HoodieMetadataColumnStats>> storedStats =
+            tableMetadata.getColumnStats(partitionAndFileNames, columnsToIndex);
+        for (StoragePathInfo baseFile : baseFiles) {
+          String fileName = baseFile.getPath().getName();
+          String fileDesc = "file " + fileName + " in partition '" + partition + "'";
+          FileFormatUtils fileFormatUtils = HoodieIOFactory.getIOFactory(storage).getFileFormatUtils(baseFile.getPath());
+          List<HoodieColumnRangeMetadata<Comparable>> expectedStats =
+              fileFormatUtils.readColumnStatsFromMetadata(storage, baseFile.getPath(), columnsToIndex, indexVersion);
+          Map<String, HoodieMetadataColumnStats> storedByColumn = storedStats
+              .getOrDefault(Pair.of(partition, fileName), Collections.emptyList()).stream()
+              .collect(Collectors.toMap(HoodieMetadataColumnStats::getColumnName, Function.identity()));
+
+          Set<String> expectedColumns = new HashSet<>();
+          for (HoodieColumnRangeMetadata<Comparable> expected : expectedStats) {
+            String column = expected.getColumnName();
+            String desc = "column stats for column " + column + " of " + fileDesc;
+            expectedColumns.add(column);
+            HoodieMetadataColumnStats stored = storedByColumn.get(column);
+            assertNotNull(stored, "Missing " + desc);
+            assertFalse(Boolean.TRUE.equals(stored.getIsDeleted()), "Deleted record found for " + desc);
+            HoodieColumnRangeMetadata<Comparable> actual = HoodieColumnRangeMetadata.fromColumnStats(stored);
+            assertEquals(expected.getNullCount(), actual.getNullCount(), "Null count mismatch for " + desc);
+            assertEquals(expected.getValueCount(), actual.getValueCount(), "Value count mismatch for " + desc);
+            assertEquals(expected.getMinValue(), actual.getMinValue(), "Min value mismatch for " + desc);
+            assertEquals(expected.getMaxValue(), actual.getMaxValue(), "Max value mismatch for " + desc);
+          }
+          assertTrue(expectedColumns.containsAll(storedByColumn.keySet()),
+              "Unexpected column stats records for " + fileDesc + ": " + storedByColumn.keySet() + " vs " + expectedColumns);
+        }
+      }
+    }
+
+    if (bloomFilterEnabled) {
+      Map<Pair<String, String>, BloomFilter> storedFilters = tableMetadata.getBloomFilters(partitionAndFileNames);
+      for (StoragePathInfo baseFile : baseFiles) {
+        String fileName = baseFile.getPath().getName();
+        String desc = "bloom filter of file " + fileName + " in partition '" + partition + "'";
+        BloomFilter stored = storedFilters.get(Pair.of(partition, fileName));
+        FileFormatUtils fileFormatUtils = HoodieIOFactory.getIOFactory(storage).getFileFormatUtils(baseFile.getPath());
+        BloomFilter expected = fileFormatUtils.readBloomFilterFromMetadata(storage, baseFile.getPath());
+        if (expected == null) {
+          assertNull(stored, "Unexpected " + desc + " when no bloom filter is present in the base file");
+        } else {
+          assertNotNull(stored, "Missing " + desc);
+          assertEquals(expected.serializeToString(), stored.serializeToString(), "Mismatch for " + desc);
+        }
+      }
     }
   }
 
